@@ -1,0 +1,126 @@
+{
+  "uid": "overview",
+  "title": "Battleship Overview",
+  "description": "Home page: global status at a glance and links to every dashboard.",
+  "tags": ["home"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "",
+      "gridPos": { "x": 0, "y": 0, "w": 24, "h": 4 },
+      "options": {
+        "mode": "markdown",
+        "content": "# Battleship - Monitoring\n\nLive health of the ft_transcendence Battleship platform. Metrics are scraped every **15 s** by Prometheus and kept for **7 days**. Pick a dashboard below for details."
+      }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Backend",
+      "gridPos": { "x": 0, "y": 4, "w": 5, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "up{job=\"django-backend\"}" } ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Database",
+      "gridPos": { "x": 5, "y": 4, "w": 5, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "pg_up" } ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Redis",
+      "gridPos": { "x": 10, "y": 4, "w": 5, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "redis_up" } ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Firing alerts",
+      "gridPos": { "x": 15, "y": 4, "w": 5, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "count(ALERTS{alertstate=\"firing\"}) or vector(0)" } ],
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] }
+        }
+      },
+      "options": { "colorMode": "background", "graphMode": "none", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 5,
+      "type": "stat",
+      "title": "Requests / s",
+      "gridPos": { "x": 20, "y": 4, "w": 4, "h": 5 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "sum(rate(django_http_requests_total_by_method_total[1m])) or vector(0)" } ],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } },
+      "options": { "colorMode": "value", "graphMode": "area", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 6,
+      "type": "dashlist",
+      "title": "Dashboards",
+      "gridPos": { "x": 0, "y": 9, "w": 12, "h": 9 },
+      "options": {
+        "showStarred": false,
+        "showRecentlyViewed": false,
+        "showSearch": true,
+        "showHeadings": false,
+        "includeVars": false,
+        "keepTime": true,
+        "maxItems": 20,
+        "query": "",
+        "tags": ["battleship"]
+      }
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "What each dashboard shows",
+      "gridPos": { "x": 12, "y": 9, "w": 12, "h": 9 },
+      "options": {
+        "mode": "markdown",
+        "content": "- **System & HTTP Health** - is the app up, how much traffic, how many errors, how fast.\n- **PostgreSQL** - database size, connections, transactions, cache hit ratio, locks.\n- **Backend Runtime** - Django process memory, CPU, open files, uptime, migrations.\n- **Monitoring Stack** - scrape targets, active alerts and Prometheus itself.\n- **Battleship Live Telemetry** - live and waiting matches, connected players and spectators, shots per minute.\n\nAlert rules: `BackendDown`, `DatabaseDown`, `RedisDown`, `HighHttp5xxRate`, `HighLatencyP95`, `PostgresTooManyConnections`."
+      }
+    }
+  ]
+}

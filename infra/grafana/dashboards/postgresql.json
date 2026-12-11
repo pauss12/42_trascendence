@@ -1,0 +1,125 @@
+{
+  "uid": "postgresql",
+  "title": "PostgreSQL",
+  "description": "Database health from postgres-exporter: availability, size, connections, transactions, cache and rows.",
+  "tags": ["battleship", "database"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "15s",
+  "time": { "from": "now-30m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "PostgreSQL up",
+      "description": "1 = postgres-exporter can connect to the database, 0 = down.",
+      "gridPos": { "x": 0, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "pg_up" } ],
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "DOWN", "color": "red" }, "1": { "text": "UP", "color": "green" } } }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "green", "value": 1 } ] }
+        }
+      },
+      "options": { "colorMode": "background", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Uptime",
+      "description": "Time since PostgreSQL was started.",
+      "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "time() - pg_postmaster_start_time_seconds" } ],
+      "fieldConfig": { "defaults": { "unit": "dtdurations" } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Database size",
+      "description": "Disk space used by the application database.",
+      "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "sum(pg_database_size_bytes{datname!~\"template.*|postgres\"})" } ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "options": { "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Cache hit ratio",
+      "description": "Share of data blocks served from memory instead of disk. Above 99% is healthy.",
+      "gridPos": { "x": 18, "y": 0, "w": 6, "h": 4 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(pg_stat_database_blks_hit{datname!~\"template.*|postgres\"}) / (sum(pg_stat_database_blks_hit{datname!~\"template.*|postgres\"}) + sum(pg_stat_database_blks_read{datname!~\"template.*|postgres\"}))" }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percentunit",
+          "decimals": 2,
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 0.9 }, { "color": "green", "value": 0.99 } ] }
+        }
+      },
+      "options": { "colorMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Connections",
+      "description": "Open connections per database.",
+      "gridPos": { "x": 0, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "pg_stat_database_numbackends{datname!~\"template.*\"}", "legendFormat": "{{datname}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Transactions per second",
+      "description": "Committed vs rolled back transactions. Rollbacks usually mean errors.",
+      "gridPos": { "x": 12, "y": 4, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(pg_stat_database_xact_commit{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "commit" },
+        { "refId": "B", "expr": "sum(rate(pg_stat_database_xact_rollback{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "rollback" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "ops" } }
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Rows per second",
+      "description": "Rows read and written by queries.",
+      "gridPos": { "x": 0, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(pg_stat_database_tup_fetched{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "fetched" },
+        { "refId": "B", "expr": "sum(rate(pg_stat_database_tup_inserted{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "inserted" },
+        { "refId": "C", "expr": "sum(rate(pg_stat_database_tup_updated{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "updated" },
+        { "refId": "D", "expr": "sum(rate(pg_stat_database_tup_deleted{datname!~\"template.*|postgres\"}[1m]))", "legendFormat": "deleted" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "rowsps" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Locks and deadlocks",
+      "description": "Locks currently held by mode, and deadlocks detected. Relevant for select_for_update() in match logic.",
+      "gridPos": { "x": 12, "y": 12, "w": 12, "h": 8 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "sum by (mode) (pg_locks_count{datname!~\"template.*|postgres\"})", "legendFormat": "{{mode}}" },
+        { "refId": "B", "expr": "sum(increase(pg_stat_database_deadlocks{datname!~\"template.*|postgres\"}[5m]))", "legendFormat": "deadlocks (5m)" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "short", "decimals": 0 } }
+    }
+  ]
+}

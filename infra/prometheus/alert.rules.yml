@@ -1,0 +1,77 @@
+# Alerting rules.
+# Each rule is a PromQL expression. When it stays true for the "for:"
+# duration, the alert goes from "pending" to "firing".
+
+groups:
+  - name: battleship-availability
+    rules:
+      # The backend stopped answering /metrics (container down or crashed).
+      - alert: BackendDown
+        expr: up{job="django-backend"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Django backend is down"
+          description: "Prometheus cannot scrape backend:8000/metrics for more than 30 seconds."
+
+      # postgres-exporter cannot reach PostgreSQL, or the exporter itself is gone
+      # (then pg_up has no series at all, which absent() detects).
+      - alert: DatabaseDown
+        expr: pg_up == 0 or absent(pg_up)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "PostgreSQL is down"
+          description: "postgres-exporter cannot connect to the database for more than 30 seconds."
+
+      # More than 5% of HTTP responses are 5xx errors over the last 2 minutes.
+      - alert: HighHttp5xxRate
+        expr: |
+          sum(rate(django_http_responses_total_by_status_total{status=~"5.."}[2m]))
+            /
+          sum(rate(django_http_responses_total_by_status_total[2m]))
+            > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High rate of HTTP 5xx errors"
+          description: "More than 5% of backend responses are server errors (5xx)."
+
+      # redis_exporter cannot reach Redis (channel layer + cache), or the exporter
+      # itself is gone (then redis_up has no series, which absent() detects).
+      - alert: RedisDown
+        expr: redis_up == 0 or absent(redis_up)
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Redis is down"
+          description: "redis-exporter cannot connect to Redis for more than 30 seconds."
+
+  - name: battleship-performance
+    rules:
+      # 95% of requests should answer in under 1 second.
+      - alert: HighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(django_http_requests_latency_seconds_by_view_method_bucket[5m])) by (le)
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Backend p95 latency above 1s"
+          description: "The slowest 5% of backend requests take more than 1 second over the last 5 minutes."
+
+      # More than 80% of the PostgreSQL connection slots are in use.
+      - alert: PostgresTooManyConnections
+        expr: sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.8
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "PostgreSQL connections above 80%"
+          description: "The database is close to max_connections; new connections may be refused."

@@ -1,0 +1,4 @@
+# Logstash settings (replaces the image default).
+api.http.host: "0.0.0.0"      # API on :9600, used by the healthcheck (internal only)
+pipeline.workers: 1           # Low traffic: one worker keeps RAM low
+xpack.monitoring.enabled: false

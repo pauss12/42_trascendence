@@ -1,0 +1,508 @@
+services:
+
+  # ---------------------------------------------------------------------------
+  # HashiCorp Vault: encrypted secrets storage and per-service tmpfs delivery.
+  # ---------------------------------------------------------------------------
+
+  vault:
+    build:
+      context: ./infra/vault
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: vault
+    entrypoint: ["/usr/local/bin/gen-vault-tls.sh"]
+    command: ["vault", "server", "-config=/vault/config/vault.hcl"]
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    networks:
+      - secrets
+    volumes:
+      - vault_data:/vault/data
+      - vault_tls:/vault/tls
+      - vault_logs:/vault/logs
+    healthcheck:
+      test: ["CMD-SHELL", "VAULT_ADDR=https://127.0.0.1:8200 VAULT_CACERT=/vault/tls/ca.crt vault status >/dev/null 2>&1 || [ $$? -eq 2 ]"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  vault-init:
+    build:
+      context: ./infra/vault
+      dockerfile: Dockerfile
+    restart: "no"
+    entrypoint: ["/bin/sh", "/usr/local/bin/vault-init.sh"]
+    networks:
+      - secrets
+    volumes:
+      - ./secrets:/secrets
+      - vault_tls:/vault/tls:ro
+      - vault_agent_auth:/vault/agent-auth
+    depends_on:
+      vault:
+        condition: service_healthy
+
+  vault-agent:
+    build:
+      context: ./infra/vault
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "0:0"
+    entrypoint: ["vault", "agent", "-config=/vault/config/agent.hcl"]
+    networks:
+      - secrets
+    volumes:
+      - vault_tls:/vault/tls:ro
+      - vault_agent_auth:/vault/agent-auth:ro
+      - secrets_backend:/run/out/backend
+      - secrets_db:/run/out/db
+      - secrets_nginx:/run/out/nginx
+      - secrets_grafana:/run/out/grafana
+      - secrets_elk:/run/out/elk
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "test -s /run/out/backend/django_secret_key -a -s /run/out/db/postgres_password -a -s /run/out/nginx/prometheus_password -a -s /run/out/grafana/admin_password -a -s /run/out/elk/elastic_password -a -s /run/out/elk/logstash_password -a -s /run/out/elk/kibana_system_password",
+        ]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+      start_period: 3s
+    depends_on:
+      vault-init:
+        condition: service_completed_successfully
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL: relational database for Django. See docs/backend.md
+  #---------------------------------------------------------------------------
+  db:
+    image: postgres:16.8-alpine3.21
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - secrets_db:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # Automatic backups of the database: one at start and then every day, the
+  # last 7 kept in ./backups/postgres on this computer (outside Docker, so
+  # they survive `make fclean`). Same image as db, so pg_dump matches the
+  # server version. `make backup` / `make restore`, see docs/backups.md.
+  db-backup:
+    image: postgres:16.8-alpine3.21
+    restart: unless-stopped
+    entrypoint: ["sh", "/scripts/run-backup-schedule.sh"]
+    env_file:
+      - .env
+    environment:
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_KEEP: ${BACKUP_KEEP:-7}
+    volumes:
+      - ./infra/backups:/scripts:ro
+      - ./backups/postgres:/backups
+      - secrets_db:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+
+# ---------------------------------------------------------------------------
+# Redis: in-memory cache for Django channels (WebSockets). See docs/backend.md
+# ---------------------------------------------------------------------------
+
+  redis:
+    image: redis:7.4.2-alpine3.21
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 3s
+
+  #---------------------------------------------------------------------------
+  # Backend: Django REST API + WebSockets. See docs/backend.md
+  #---------------------------------------------------------------------------
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Ship logs to ELK (see docs/elk_logging.md). Non-blocking UDP:
+      # the backend never waits for Logstash and does not depend on it.
+      LOGSTASH_HOST: logstash
+      LOGSTASH_PORT: "5000"
+      # LAN IP detected by `make up`: added to ALLOWED_HOSTS and
+      # CSRF_TRUSTED_ORIGINS so a second computer can play.
+      HOST_IP: ${HOST_IP:-}
+    volumes:
+      - ./backend:/app
+      - /app/.venv
+      - secrets_backend:/run/secrets:ro
+    # No ports: browsers reach it through Nginx (https://<host>:8443/api/),
+    # Prometheus through the internal network. /metrics is never proxied.
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # NGINX: single public entrypoint over HTTPS, serves the React build and proxies
+  # /api/, /ws/, /grafana/ and /kibana/. See
+  # ---------------------------------------------------------------------------
+
+  nginx:
+    build:
+      context: ./infra/nginx
+      additional_contexts:
+        frontend: ./frontend
+    restart: unless-stopped
+    environment:
+      # Added to the TLS certificate (subjectAltName) by gen-cert.sh.
+      HOST_IP: ${HOST_IP:-}
+    volumes:
+      - nginx_certs:/etc/nginx/certs
+      - secrets_nginx:/run/secrets:ro
+    ports:
+      - "8443:8443"
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # Monitoring module (Prometheus + Grafana). See docs/monitoring.md
+  # Flow: backend /metrics + postgres-exporter -> Prometheus -> Grafana
+  # ---------------------------------------------------------------------------
+
+  # Reads PostgreSQL internal stats and exposes them as metrics on :9187.
+  postgres-exporter:
+    image: quay.io/prometheuscommunity/postgres-exporter:v0.17.1
+    restart: unless-stopped
+    environment:
+      DATA_SOURCE_URI: "db:5432/${POSTGRES_DB}?sslmode=disable"
+      DATA_SOURCE_USER: ${POSTGRES_USER}
+      DATA_SOURCE_PASS_FILE: /run/secrets/postgres_password
+    volumes:
+      - secrets_db:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+
+  # Reads Redis stats (memory, clients, commands) and exposes them on :9121.
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.67.0
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: "redis://redis:6379"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.4.1
+    restart: unless-stopped
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+      # Reached at https://<host>:8443/prometheus/ through Nginx (login
+      # required), which removes the /prometheus prefix. Inside Docker it is
+      # still http://prometheus:9090 (Grafana datasource, self-scrape).
+      - "--web.external-url=https://localhost:8443/prometheus/"
+      - "--web.route-prefix=/"
+    volumes:
+      - ./infra/prometheus:/etc/prometheus:ro
+      - prometheus_data:/prometheus
+    # No ports: reached through Nginx.
+
+  # Dashboards UI. Datasource and dashboards are provisioned from files,
+  # login is required (no anonymous access, no sign-up).
+  grafana:
+    image: grafana/grafana:11.6.0
+    restart: unless-stopped
+    environment:
+      GF_SECURITY_ADMIN_USER__FILE: /run/secrets/admin_user
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/admin_password
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_ALLOW_ORG_CREATE: "false"
+      # Hardening: no external calls, no public snapshots, no embedding in iframes.
+      GF_SNAPSHOTS_EXTERNAL_ENABLED: "false"
+      GF_SECURITY_DISABLE_GRAVATAR: "true"
+      GF_SECURITY_ALLOW_EMBEDDING: "false"
+      GF_SECURITY_COOKIE_SAMESITE: "strict"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      # Served under /grafana/ behind Nginx on the same HTTPS origin.
+      GF_SERVER_ROOT_URL: "https://%(domain)s:8443/grafana/"
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      # Open our overview dashboard after login instead of the Grafana welcome page.
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/overview.json
+      # Hide the Grafana blog/news feed.
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Don't auto-install catalog plugins (e.g. grafana-lokiexplore-app, which
+      # is incompatible with 11.6 and errors in the browser console). We don't use Loki.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+    volumes:
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+      - secrets_grafana:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+
+  # ---------------------------------------------------------------------------
+  # Log management module (ELK). See docs/logging.md
+  # Flow: Django -> Logstash -> Elasticsearch -> Kibana
+  # ---------------------------------------------------------------------------
+
+  # Stores and indexes the logs. Single node, tuned for 42 rootless Docker:
+  # no sudo (allow_mmap=false), no ulimits, named volume, 512MB heap.
+  elasticsearch:
+    image: elasticsearch:8.17.4
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - /with-secrets.sh
+      - ELASTIC_PASSWORD=/run/secrets/elastic_password
+      - --
+      - /bin/tini
+      - --
+      - /usr/local/bin/docker-entrypoint.sh
+    command: ["eswrapper"]
+    environment:
+      discovery.type: single-node
+      node.store.allow_mmap: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+      # Security: every request needs a user + password.
+      xpack.security.enabled: "true"
+      # Internal traffic only; external HTTPS is handled by Nginx.
+      xpack.security.http.ssl.enabled: "false"
+      xpack.license.self_generated.type: basic
+      # Not used, saves RAM.
+      xpack.ml.enabled: "false"
+      # Keep accepting logs on nearly full disks (42 machines).
+      cluster.routing.allocation.disk.threshold_enabled: "false"
+      # Folders allowed for snapshot repositories (step 4): the archive, and
+      # a scratch folder where `make restore-logs` unpacks an archive.
+      path.repo: /usr/share/elasticsearch/snapshots,/usr/share/elasticsearch/restore
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+      - es_snapshots:/usr/share/elasticsearch/snapshots
+      # Scripts for `make archive-logs`, `make restore-logs`, `make demo-retention`.
+      - ./infra/elasticsearch:/es-scripts:ro
+      - ./infra/vault/tools/with-secrets.sh:/with-secrets.sh:ro
+      - secrets_elk:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s -u elastic:$$(cat /run/secrets/elastic_password) http://localhost:9200/_cluster/health | grep -qE '\"status\":\"(green|yellow)\"'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # One-shot setup, then exits: Logstash user/role, kibana_system password,
+  # log archiving (snapshots) and retention (ILM 7 days).
+  # Reuses the Elasticsearch image (already downloaded, has bash + curl).
+  es-init:
+    image: elasticsearch:8.17.4
+    restart: "no"
+    # Root only to give the es_snapshots folder to the elasticsearch user.
+    user: "0:0"
+    entrypoint:
+      - /bin/sh
+      - /with-secrets.sh
+      - ELASTIC_PASSWORD=/run/secrets/elastic_password
+      - LOGSTASH_PASSWORD=/run/secrets/logstash_password
+      - KIBANA_SYSTEM_PASSWORD=/run/secrets/kibana_system_password
+      - --
+      - bash
+      - /es-init.sh
+    volumes:
+      - ./infra/elasticsearch/es-init.sh:/es-init.sh:ro
+      - es_snapshots:/usr/share/elasticsearch/snapshots
+      - ./infra/vault/tools/with-secrets.sh:/with-secrets.sh:ro
+      - secrets_elk:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+
+  # Receives JSON logs from Django on :5000 (UDP/TCP), transforms them and
+  # writes them to Elasticsearch as the logstash_internal user. 256MB heap.
+  logstash:
+    image: logstash:8.17.4
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - /with-secrets.sh
+      - LOGSTASH_PASSWORD=/run/secrets/logstash_password
+      - --
+      - /usr/local/bin/docker-entrypoint
+    environment:
+      LS_JAVA_OPTS: "-Xms256m -Xmx256m"
+    volumes:
+      - ./infra/logstash/config/logstash.yml:/usr/share/logstash/config/logstash.yml:ro
+      - ./infra/logstash/pipeline:/usr/share/logstash/pipeline:ro
+      - ./infra/vault/tools/with-secrets.sh:/with-secrets.sh:ro
+      - secrets_elk:/run/secrets:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9600 >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      es-init:
+        condition: service_completed_successfully
+    # No ports: the backend reaches it through the internal Docker network.
+
+  # Web UI to search the logs and see dashboards. Login required (users of
+  # Elasticsearch). Served under /kibana behind Nginx.
+  kibana:
+    image: kibana:8.17.4
+    restart: unless-stopped
+    entrypoint:
+      - /bin/sh
+      - /with-secrets.sh
+      - ELASTICSEARCH_PASSWORD=/run/secrets/kibana_system_password
+      - --
+      - /bin/tini
+      - --
+      - /usr/local/bin/kibana-docker
+    environment:
+      ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]'
+      # Built-in service user, password set by es-init (never "elastic").
+      ELASTICSEARCH_USERNAME: kibana_system
+      SERVER_BASEPATH: /kibana
+      SERVER_REWRITEBASEPATH: "true"
+      SERVER_PUBLICBASEURL: https://localhost:8443/kibana
+      NODE_OPTIONS: "--max-old-space-size=512"
+      TELEMETRY_OPTIN: "false"
+      NEWSFEED_ENABLED: "false"
+    volumes:
+      - ./infra/vault/tools/with-secrets.sh:/with-secrets.sh:ro
+      - secrets_elk:/run/secrets:ro
+    healthcheck:
+      # 200 or 401 = Kibana is up (401: security is on and asks for a login).
+      test: ["CMD-SHELL", "curl -s -o /dev/null -w '%{http_code}' http://localhost:5601/kibana/api/status | grep -qE '^(200|401)$$'"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      es-init:
+        condition: service_completed_successfully
+    # No ports: reached through Nginx at https://<host>:8443/kibana
+
+  # One-shot setup: creates the "Battleship logs" data view and imports the
+  # dashboards in infra/kibana/objects/, then exits.
+  kibana-init:
+    image: elasticsearch:8.17.4
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - /with-secrets.sh
+      - ELASTIC_PASSWORD=/run/secrets/elastic_password
+      - --
+      - bash
+      - /kibana-init.sh
+    volumes:
+      - ./infra/kibana/kibana-init.sh:/kibana-init.sh:ro
+      - ./infra/kibana/objects:/kibana-objects:ro
+      - ./infra/vault/tools/with-secrets.sh:/with-secrets.sh:ro
+      - secrets_elk:/run/secrets:ro
+    depends_on:
+      vault-agent:
+        condition: service_healthy
+      kibana:
+        condition: service_healthy
+
+networks:
+  secrets:
+    internal: true
+
+volumes:
+  pg_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  es_data:
+  es_snapshots:
+  nginx_certs:
+  vault_data:
+  vault_tls:
+  vault_logs:
+  vault_agent_auth:
+  secrets_backend:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755"
+  secrets_db:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755"
+  secrets_nginx:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755"
+  secrets_grafana:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755"
+  secrets_elk:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0755"
